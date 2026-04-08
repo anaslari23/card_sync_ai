@@ -1,0 +1,25 @@
+[
+  
+    {
+        "appName": "CardSyncAI Dev",
+        "appBundleId": "com.primacyinfotech.cardsyncai.dev",
+        "urlScheme": "http",
+        "hostname": "192.168.1.22:8016",
+        "version": "1.0.2+2"
+    },
+    {
+        "appName": "CardSyncAI Demo",
+        "appBundleId": "com.primacyinfotech.cardsyncai.odoo",
+        "urlScheme": "http",
+        "hostname": "136.144.31.133:5018",
+        "version": "1.0.7+7"
+      },
+     {
+       "appName": "CardSyncAI Primacy",
+       "appBundleId": "com.primacyinfotech.cardsyncai",
+       "urlScheme": "https",
+       "hostname": "app.primacyinfotech.com",
+       "version": "1.0.9+9"
+     }
+    
+  ]

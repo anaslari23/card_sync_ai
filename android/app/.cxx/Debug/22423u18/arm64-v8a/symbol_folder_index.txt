@@ -1,0 +1,1 @@
+/home/jayadrata/Coding/Primacy/card_sync_ai/build/app/intermediates/cxx/Debug/22423u18/obj/arm64-v8a

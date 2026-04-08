@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+python-multipart
+torch
+transformers
+pillow
+google-generativeai
+paddleocr
+# paddlepaddle # or paddlepaddle-gpu depending on hardware
+opencv-python

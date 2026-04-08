@@ -1,0 +1,18 @@
+flutter_native_splash:
+  color: "#ffffff"
+  # background_image: assets/splash_background.jpeg
+  image: assets/logo.jpg
+  # branding: assets/sp_branding.png
+  # branding_mode: bottom
+  # branding_bottom_padding: 100
+
+  android_12:
+    icon_background_color: "#ffffff"
+    # background_image: assets/splash_background.jpeg
+    image: assets/logo.jpg
+    # branding: assets/sp_branding.png
+    # branding_bottom_padding: 100
+
+  ios: true
+
+  web: false
