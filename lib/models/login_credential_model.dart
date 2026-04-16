@@ -47,7 +47,7 @@ class LoginCredentialModel {
       email: json['email'],
       password: json['password'],
       token: json['token'],
-      geminiApi: json['gemini_api'],
+      geminiApi: json['gemini_api'] ?? '',
       userId: json['user_id'],
       name: json['name'],
       baseUrl: json['base_url'] ?? '',

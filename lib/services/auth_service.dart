@@ -102,25 +102,31 @@ class AuthService extends GetxController {
   /// Handle stored credentials on app startup
   Future<void> _processStoredCredentials(
       LoginCredentialModel credentials) async {
-    // // _log("Processing stored credentials: ${credentials.toJson()}");
-
-    // // Check if we're already authenticating
-    // if (_isAuthenticating) {
-    //   return;
-    // }
-
-    // // _log("Setting _isAuthenticating flag to true");
-    // _isAuthenticating = true;
-
     try {
+      // ✅ FIX: Initialize Gemini IMMEDIATELY from stored credentials so it's
+      // available even before the network login call completes.
+      if (credentials.geminiApi.isNotEmpty) {
+        Gemini.init(apiKey: credentials.geminiApi);
+        print('[AuthService] Gemini initialized from stored credentials.');
+      } else {
+        print(
+            '[AuthService] WARNING: No stored Gemini API key. Gemini will not work until login completes.');
+      }
+
+      // Restore credentials to state so the app can use them immediately
+      _loginCredentials.value = credentials;
+
+      // Then refresh in the background with a fresh network login
       signIn(
         db: credentials.db,
         email: credentials.email,
         password: credentials.password,
         baseUrl: credentials.baseUrl,
         urlScheme: credentials.urlScheme,
+        isInitialLoad: true,
       );
     } catch (e) {
+      print('[AuthService] Error in _processStoredCredentials: $e');
       await signOut(showMessage: false);
     } finally {
       _isAuthenticating = false;
@@ -312,9 +318,15 @@ class AuthService extends GetxController {
         // Update local state
         _loginCredentials.value = newCredentials;
 
-        // Initialize Gemini API
+        // ✅ FIX: Always re-initialize Gemini on every successful login
+        // (covers both initial login and background session refresh).
         if (newCredentials.geminiApi.isNotEmpty) {
           Gemini.init(apiKey: newCredentials.geminiApi);
+          print(
+              '[AuthService] Gemini re-initialized with fresh API key from server. Key starts with: ${newCredentials.geminiApi.substring(0, 8)}...');
+        } else {
+          print(
+              '[AuthService] ❌ Server returned empty gemini_api! Check your backend \'gemini_api\' field in the login response.');
         }
 
         if (!isInitialLoad) {

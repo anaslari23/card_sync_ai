@@ -18,12 +18,14 @@ Future<Uint8List> compressImage(Uint8List list) async {
   }
   final originalSize = list.lengthInBytes;
 
+  // ✅ BALANCE: 1280px is enough for crisp business card text.
+  // 800px was too small and caused Gemini to misread/hallucinate.
   var result = await FlutterImageCompress.compressWithList(
     list,
-    // minHeight: 1080, // Reduced from 1920
-    // minWidth: 720, // Reduced from 1080
-    quality: 50, // Adjusted quality
-    rotate: 0, // No rotation by default
+    minHeight: 720,
+    minWidth: 1280,
+    quality: 70,
+    rotate: 0,
   );
 
   final compressedSize = result.lengthInBytes;

@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:card_sync_ai/constants/field_const.dart';
 import 'package:card_sync_ai/models/card_source.dart';
 import 'package:card_sync_ai/models/visiting_card_data.dart';
 import 'package:card_sync_ai/utils/image_handler.dart';
@@ -18,11 +17,14 @@ import '../models/business_card_model.dart';
 class _ExtractionConstants {
   static const int maxTextLength = 10000;
   static const int minTextLength = 5;
-  static const double aiTemperature = 0.1;
+  // ✅ SPEED: 2048 tokens to ensure long cards never get cut off.
   static const int maxTokens = 2048;
+
+  // ✅ SPEED: gemini-1.5-flash is 10x more available than Pro (avoids 503 errors).
+  static const String geminiModel = 'gemini-1.5-flash';
+
   static const CardSource qrCodeSource = CardSource.qrCode;
-  static const CardSource imageSource =
-      CardSource.camera; // Default for image extraction
+  static const CardSource imageSource = CardSource.camera;
 
   // Use localhost (ensure you run 'adb reverse tcp:8000 tcp:8000')
   static const String backendUrl = "http://localhost:8000/scan";
@@ -30,61 +32,43 @@ class _ExtractionConstants {
 
 // AI Prompts in a separate class for better organization
 class _AIPrompts {
+  // ✅ SPEED: Compact prompt — shorter input = fewer tokens = faster response
   static String get _baseJsonStructure => '''
 {
-  "${FieldConst.title}": "honorific like Mr., Mrs., Dr., Prof. - ONLY if it comes before the name",
-  "${FieldConst.firstName}": "first name",
-  "${FieldConst.middleName}": "middle name",
-  "${FieldConst.lastName}": "last name",
-  "${FieldConst.primaryPhone}": "primary phone in E.164 format",
-  "${FieldConst.mobilePhone}": "mobile phone in E.164 format",
-  "${FieldConst.email}": "email address",
-  "${FieldConst.companyName}": "company or organization name",
-  "${FieldConst.position}": "job title or position",
-  "${FieldConst.description}": "company or role description",
-  "${FieldConst.website}": "website URL",
-  "${FieldConst.industry}": "industry or business sector",
-  "${FieldConst.street}": "street address",
-  "${FieldConst.city}": "city",
-  "${FieldConst.state}": "state or province",
-  "${FieldConst.postalCode}": "postal or ZIP code",
-  "${FieldConst.country}": "country",
-  "${FieldConst.notes}": "additional information or notes"
+  "title": "",
+  "first_name": "",
+  "middle_name": "",
+  "last_name": "",
+  "primary_phone": "",
+  "mobile_phone": "",
+  "email": "",
+  "company_name": "",
+  "position": "",
+  "description": "",
+  "website": "",
+  "industry": "",
+  "street": "",
+  "city": "",
+  "state": "",
+  "postal_code": "",
+  "country": "",
+  "notes": ""
 }''';
 
-  static String get _baseRules => '''
-IMPORTANT RULES:
-1. Extract ALL available information accurately
-2. If multiple people are mentioned, put the primary person in main fields and others in notes
-3. Phone numbers should be in E.164 format (e.g., +1234567890)
-4. Only use title field for honorifics before the name (Mr., Mrs., Dr., Prof.)
-5. Professional credentials (M.D., Ph.D., MBA) go in position field, not title
-6. Return valid JSON only, no markdown formatting.
-7. CRITICAL: Ensure the JSON is complete and ends with "}". Do not truncate the response.
-8. Use null for missing fields
-9. Ensure addresses are complete when extracted
-10. Separate personal titles from professional positions''';
+  static String getImageExtractionPrompt() =>
+      'Act as a professional business card scanner. Your task is to extract EVERY piece of information from the attached image.\n\n'
+      'INSTRUCTIONS:\n'
+      '1. Scan carefully for: Name, Designation, Company, Multiple Phones, Emails, Website, and full Address.\n'
+      '2. If a field has multiple values (like 2 phone numbers), put one in primary/mobile and others in notes.\n'
+      '3. Return the data as a single, valid JSON object.\n'
+      '4. IMPORTANT: Do not stop or truncate. Ensure the JSON is valid and ends with a "}".\n\n'
+      'OUTPUT STRUCTURE:\n'
+      '$_baseJsonStructure';
 
-  static String getImageExtractionPrompt() => '''
-Extract business card data from the image and return it as JSON in this exact format:
-$_baseJsonStructure
-
-$_baseRules
-
-Additional rules for image extraction:
-- Extract data from both sides if visible
-- Handle multiple languages if present
-- Pay attention to logos and visual context
-- Extract social media handles if visible''';
-
-  static String getTextExtractionPrompt(String text) => '''
-Extract business card data from the following text and return it as JSON in this exact format:
-$_baseJsonStructure
-
-$_baseRules
-
-Text to analyze:
-$text''';
+  static String getTextExtractionPrompt(String text) =>
+      'Extract all business card details from the text below into a valid JSON object. Do not truncate.\n'
+      'Structure: $_baseJsonStructure\n\n'
+      'TEXT:\n$text';
 }
 
 // Retries a Gemini API call on transient errors (e.g. 503) with exponential backoff
@@ -94,9 +78,22 @@ Future<T?> _retryGeminiCall<T>(Future<T?> Function() call,
     try {
       return await call();
     } catch (e) {
-      final isTransient = e.toString().contains('503') ||
-          e.toString().contains('Service Unavailable') ||
-          e.toString().contains('500');
+      final errStr = e.toString();
+
+      // ✅ FIX: 403 = API key invalid / unauthorized. Don't retry — fail fast.
+      if (errStr.contains('403')) {
+        print(
+            '[Gemini] ❌ 403 Forbidden — Invalid or missing API key. Check that:\n'
+            '  1. Your backend returns a valid "gemini_api" key in /api/auth/login\n'
+            '  2. The key is enabled for Gemini API in Google AI Studio\n'
+            '  3. The key has no IP/app restrictions blocking it\n'
+            '  Error: $e');
+        rethrow;
+      }
+
+      final isTransient = errStr.contains('503') ||
+          errStr.contains('Service Unavailable') ||
+          errStr.contains('500');
       if (isTransient && attempt < maxAttempts) {
         final delay = Duration(seconds: 1 << (attempt - 1)); // 1s, 2s, 4s
         print(
@@ -120,8 +117,8 @@ class _ExtractionService {
     String? imageBase64,
   }) async {
     try {
-      // Clean the JSON response from AI
-      final jsonString = jsonText
+      // Step 1: Strip markdown fences and whitespace
+      String jsonString = jsonText
           .replaceAll('```json', '')
           .replaceAll('```', '')
           .replaceAll('`', '')
@@ -132,7 +129,43 @@ class _ExtractionService {
         return null;
       }
 
-      final dynamic parsedJson = jsonDecode(jsonString);
+      // Step 2: Extract just the JSON object (from first '{' to last '}')
+      final start = jsonString.indexOf('{');
+      final end = jsonString.lastIndexOf('}');
+
+      if (start != -1) {
+        if (end > start) {
+          jsonString = jsonString.substring(start, end + 1);
+        } else {
+          // ✅ REPAIR: JSON was truncated — try to close the object gracefully
+          print('JSON appears truncated, attempting auto-repair...');
+          jsonString = jsonString.substring(start);
+
+          // Find the last complete-looking field end (either '",', 'null,', or 'false,')
+          // This is a safer way to clean truncated JSON than just lastIndexOf(',')
+          final lastFieldEnd =
+              RegExp(r'[:,]\s*["\w\s]+$').firstMatch(jsonString);
+          if (lastFieldEnd != null) {
+            jsonString = jsonString.substring(0, lastFieldEnd.start);
+          }
+
+          // Ensure it ends with a closing brace
+          if (!jsonString.trim().endsWith('}')) {
+            jsonString =
+                '${jsonString.trim().endsWith(',') ? jsonString.substring(0, jsonString.length - 1) : jsonString}}';
+          }
+          print('Repaired JSON: $jsonString');
+        }
+      }
+
+      dynamic parsedJson;
+      try {
+        parsedJson = jsonDecode(jsonString);
+      } catch (e) {
+        print('JSON parse failed even after repair: $e');
+        print('Raw JSON string: $jsonText');
+        return null;
+      }
 
       if (parsedJson is! Map<String, dynamic>) {
         print(
@@ -183,10 +216,10 @@ class _ExtractionService {
   /// Creates optimized AI generation configuration
   static GenerationConfig _createAIConfig() {
     return GenerationConfig(
-      temperature: _ExtractionConstants.aiTemperature,
+      temperature: 0.0, // Maximum precision for OCR (avoids guessing)
       maxOutputTokens: _ExtractionConstants.maxTokens,
-      topP: 0.9, // Balanced precision
-      topK: 40,
+      topP: 1.0,
+      topK: 1,
     );
   }
 
@@ -330,19 +363,25 @@ Future<BusinessCardModel?> captureAndExtractCardDetails({
       return card;
     }
 
-    // 2. FALLBACK: Direct Gemini extraction (if backend is down or failed)
-    print('Falling back to direct Gemini extraction...');
-    final prompt = ocrText != null
-        ? "${_AIPrompts.getImageExtractionPrompt()}\n\nHere is the OCR text extracted from the card to help you:\n$ocrText"
-        : _AIPrompts.getImageExtractionPrompt();
+    print('SCANNING: Processing with Gemini Pro...');
+    print('Image size: ${imageBytes.length} bytes');
+
+    final stopwatch = Stopwatch()..start(); // ⏱️ Start Timer
+
+    final prompt = _AIPrompts.getImageExtractionPrompt();
 
     final response = await _retryGeminiCall(
       () => Gemini.instance.textAndImage(
+        modelName: _ExtractionConstants.geminiModel,
         generationConfig: _ExtractionService._createAIConfig(),
         text: prompt,
         images: [imageBytes!],
       ),
     );
+
+    stopwatch.stop(); // ⏱️ Stop Timer
+    print(
+        '✅ EXTRACTION COMPLETED in ${stopwatch.elapsed.inMilliseconds / 1000}s');
 
     if (response?.content?.parts?.isEmpty ?? true) {
       print('No response from AI for image extraction');
@@ -392,6 +431,7 @@ Future<BusinessCardModel?> captureAndExtractCardDetailsFromText(
     final response = await _retryGeminiCall(
       () => Gemini.instance.text(
         _AIPrompts.getTextExtractionPrompt(processedText),
+        modelName: _ExtractionConstants.geminiModel, // ✅ SPEED: flash model
         generationConfig: _ExtractionService._createAIConfig(),
       ),
     );
