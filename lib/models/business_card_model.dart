@@ -1,6 +1,7 @@
 import 'package:card_sync_ai/constants/field_const.dart';
 import 'package:card_sync_ai/models/card_source.dart';
 import 'package:card_sync_ai/models/visiting_card_data.dart';
+import 'package:card_sync_ai/utils/company_name_resolver.dart';
 import 'package:uuid/uuid.dart';
 
 class BusinessCardModel {
@@ -10,6 +11,7 @@ class BusinessCardModel {
   String? firstName;
   String? middleName;
   String? lastName;
+  List<String> coOwners;
   String? primaryPhone;
   String? mobilePhone;
   String? officePhone;
@@ -70,6 +72,7 @@ class BusinessCardModel {
     this.firstName,
     this.middleName,
     this.lastName,
+    List<String>? coOwners,
     this.primaryPhone,
     this.mobilePhone,
     this.officePhone,
@@ -98,35 +101,116 @@ class BusinessCardModel {
     this.assignedToId,
     this.note,
     this.source = CardSource.unknown,
-  })  : id = id ?? Uuid().v1(),
+  })  : coOwners = coOwners ?? const [],
+        id = id ?? Uuid().v1(),
         createdAt = createdAt ?? DateTime.now();
 
   factory BusinessCardModel.fromJson(
     Map<String, dynamic> json, {
     String? image,
   }) {
+    String? stringValue(List<String> keys) {
+      for (final key in keys) {
+        final value = json[key];
+        if (value == null) continue;
+        final text = value.toString().trim();
+        if (text.isNotEmpty) return text;
+      }
+      return null;
+    }
+
+    List<String> stringListValue(List<String> keys) {
+      for (final key in keys) {
+        final value = json[key];
+        if (value == null) continue;
+        if (value is List) {
+          return value
+              .map((item) => item.toString().trim())
+              .where((item) => item.isNotEmpty)
+              .toList();
+        }
+        final text = value.toString().trim();
+        if (text.isEmpty) continue;
+        return text
+            .split(RegExp(r'[\n,;]+'))
+            .map((item) => item.trim())
+            .where((item) => item.isNotEmpty)
+            .toList();
+      }
+      return const [];
+    }
+
+    final fullName = stringValue([FieldConst.name, 'full_name', 'fullName']);
+    final firstName = stringValue([FieldConst.firstName, 'firstName']) ??
+        _firstName(fullName);
+    final middleName = stringValue([FieldConst.middleName, 'middleName']);
+    final lastName =
+        stringValue([FieldConst.lastName, 'lastName']) ?? _lastName(fullName);
+    final street = stringValue([
+      FieldConst.street,
+      FieldConst.address,
+      'street_address',
+      'streetAddress',
+    ]);
+    final position = stringValue([
+      FieldConst.position,
+      'designation',
+      'job_title',
+      'jobTitle',
+    ]);
+    var companyName =
+        stringValue([FieldConst.companyName, 'company', 'companyName']);
+    var notes = stringValue([FieldConst.notes]);
+    final displayName = [firstName, middleName, lastName]
+        .where((part) => part?.trim().isNotEmpty == true)
+        .join(' ');
+    if (companyName == null && notes != null) {
+      companyName = CompanyNameResolver.resolveBestCandidate(
+        notes.split(RegExp(r'\r?\n')),
+        existingName: displayName.isEmpty ? fullName : displayName,
+        designation: position,
+      );
+    }
+    notes = CompanyNameResolver.removeLineFromNotes(notes, companyName);
+
     return BusinessCardModel(
       id: json[FieldConst.uniqueId],
       image: image ?? json[FieldConst.image],
-      title: json[FieldConst.title],
-      firstName: json[FieldConst.firstName],
-      middleName: json[FieldConst.middleName],
-      lastName: json[FieldConst.lastName],
-      primaryPhone: json[FieldConst.primaryPhone],
-      mobilePhone: json[FieldConst.mobilePhone],
-      email: json[FieldConst.email],
-      companyName: json[FieldConst.companyName],
-      position: json[FieldConst.position],
-      description: json[FieldConst.description],
-      website: json[FieldConst.website],
-      industry: json[FieldConst.industry],
-      street: json[FieldConst.street],
-      city: json[FieldConst.city],
-      state: json[FieldConst.state],
-      postalCode: json[FieldConst.postalCode],
-      country: json[FieldConst.country],
-      notes: json[FieldConst.notes],
-      leadId: json[FieldConst.leadId],
+      title: stringValue([FieldConst.title]),
+      firstName: firstName,
+      middleName: middleName,
+      lastName: lastName,
+      coOwners: stringListValue([
+        FieldConst.coOwners,
+        'coOwners',
+        'co_owner',
+        'coOwner',
+        'owners',
+        'partners',
+      ]),
+      primaryPhone: stringValue([
+        FieldConst.primaryPhone,
+        FieldConst.phone,
+        'phone_number',
+        'phoneNumber',
+      ]),
+      mobilePhone:
+          stringValue([FieldConst.mobilePhone, 'mobile', 'mobilePhone']),
+      officePhone:
+          stringValue([FieldConst.officePhone, 'office', 'officePhone']),
+      email: stringValue([FieldConst.email]),
+      companyName: companyName,
+      position: position,
+      description: stringValue([FieldConst.description]),
+      website: stringValue([FieldConst.website, 'url']),
+      industry: stringValue([FieldConst.industry]),
+      street: street,
+      city: stringValue([FieldConst.city]),
+      state: stringValue([FieldConst.state]),
+      postalCode: stringValue([FieldConst.postalCode, 'zip', 'zipcode']),
+      country: stringValue([FieldConst.country]),
+      notes: notes,
+      leadId: stringValue([FieldConst.leadId, 'leadId']),
       savedToDraft: json[FieldConst.savedToDraft] ?? false,
       savedToContact: json[FieldConst.savedToContact] ?? false,
       savedToOdoo: json[FieldConst.savedToOdoo] ?? false,
@@ -146,6 +230,25 @@ class BusinessCardModel {
     );
   }
 
+  static List<String> _nameParts(String? fullName) {
+    if (fullName == null) return const [];
+    return fullName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((part) => part.isNotEmpty)
+        .toList();
+  }
+
+  static String? _firstName(String? fullName) {
+    final parts = _nameParts(fullName);
+    return parts.isEmpty ? null : parts.first;
+  }
+
+  static String? _lastName(String? fullName) {
+    final parts = _nameParts(fullName);
+    return parts.length < 2 ? null : parts.sublist(1).join(' ');
+  }
+
   factory BusinessCardModel.fromVisitingCardData(
     VisitingCardData data, {
     String? image,
@@ -153,13 +256,13 @@ class BusinessCardModel {
     return BusinessCardModel(
       image: image,
       firstName: data.name,
+      coOwners: _coOwnersFromNotes(data.rawText),
       primaryPhone: data.phone,
       email: data.email,
       companyName: data.company,
       position: data.designation,
       website: data.website,
       street: data.address,
-      notes: data.rawText,
       source: CardSource.camera,
     );
   }
@@ -171,8 +274,10 @@ class BusinessCardModel {
         FieldConst.firstName: firstName,
         FieldConst.middleName: middleName,
         FieldConst.lastName: lastName,
+        FieldConst.coOwners: coOwners,
         FieldConst.primaryPhone: primaryPhone,
         FieldConst.mobilePhone: mobilePhone,
+        FieldConst.officePhone: officePhone,
         FieldConst.email: email,
         FieldConst.companyName: companyName,
         FieldConst.position: position,
@@ -206,6 +311,7 @@ class BusinessCardModel {
     String? firstName,
     String? middleName,
     String? lastName,
+    List<String>? coOwners,
     String? primaryPhone,
     String? mobilePhone,
     String? officePhone,
@@ -242,6 +348,7 @@ class BusinessCardModel {
       firstName: firstName ?? this.firstName,
       middleName: middleName ?? this.middleName,
       lastName: lastName ?? this.lastName,
+      coOwners: coOwners ?? this.coOwners,
       primaryPhone: primaryPhone ?? this.primaryPhone,
       mobilePhone: mobilePhone ?? this.mobilePhone,
       officePhone: officePhone ?? this.officePhone,
@@ -271,5 +378,18 @@ class BusinessCardModel {
       note: note ?? this.note,
       source: source ?? this.source,
     );
+  }
+
+  static List<String> _coOwnersFromNotes(String? rawText) {
+    if (rawText == null) return const [];
+    final coOwnerMatch = RegExp(r'co-?owners?\s*:\s*(.+)', caseSensitive: false)
+        .firstMatch(rawText);
+    if (coOwnerMatch == null) return const [];
+    return coOwnerMatch
+        .group(1)!
+        .split(RegExp(r'[,;]+'))
+        .map((item) => item.trim())
+        .where((item) => item.isNotEmpty)
+        .toList();
   }
 }

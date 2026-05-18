@@ -5,7 +5,6 @@ import 'package:card_sync_ai/exports.dart';
 import 'package:card_sync_ai/managers/loading_manager.dart';
 import 'package:card_sync_ai/screens/home_screen.dart';
 import 'package:card_sync_ai/utils/extract_card_details.dart';
-import 'package:card_sync_ai/utils/image_handler.dart';
 import 'package:card_sync_ai/utils/marge_image_side_by_side.dart';
 import 'package:card_sync_ai/utils/save_contact.dart';
 import 'package:card_sync_ai/utils/save_to_odoo.dart';
@@ -13,6 +12,7 @@ import 'package:card_sync_ai/widgets/custom_button.dart';
 import 'package:card_sync_ai/widgets/custom_form_field.dart';
 import 'package:card_sync_ai/widgets/my_scaffold.dart'; // Add this import
 import 'package:form_validator/form_validator.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:oktoast/oktoast.dart';
 
 /// Enum representing different save destinations for a business card
@@ -30,16 +30,16 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
   final _formKey = GlobalKey<FormState>();
   BusinessCardModel? _card;
   String? _image;
-  String? _backImage;
-  final bool _showingBackSide = false;
 
   // Form Controllers
   final _titleController = TextEditingController();
   final _firstNameController = TextEditingController();
   final _middleNameController = TextEditingController();
   final _lastNameController = TextEditingController();
+  final List<TextEditingController> _coOwnerControllers = [];
   final _primaryPhoneController = TextEditingController();
   final _mobilePhoneController = TextEditingController();
+  final _officePhoneController = TextEditingController();
   final _emailController = TextEditingController();
   final _companyNameController = TextEditingController();
   final _positionController = TextEditingController();
@@ -56,8 +56,30 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
   @override
   void initState() {
     super.initState();
-    if (Get.arguments != null) {
-      _setData(businessCardData: Get.arguments as BusinessCardModel);
+    final args = Get.arguments;
+    if (args is BusinessCardModel) {
+      _card = args;
+      _image = args.image;
+      _titleController.text = args.title ?? '';
+      _firstNameController.text = args.firstName ?? '';
+      _middleNameController.text = args.middleName ?? '';
+      _lastNameController.text = args.lastName ?? '';
+      _setCoOwnerControllers(args.coOwners);
+      _primaryPhoneController.text = args.primaryPhone ?? '';
+      _mobilePhoneController.text = args.mobilePhone ?? '';
+      _officePhoneController.text = args.officePhone ?? '';
+      _emailController.text = args.email ?? '';
+      _companyNameController.text = args.companyName ?? '';
+      _positionController.text = args.position ?? '';
+      _descriptionController.text = args.description ?? '';
+      _websiteController.text = args.website ?? '';
+      _industryController.text = args.industry ?? '';
+      _streetController.text = args.street ?? '';
+      _cityController.text = args.city ?? '';
+      _stateController.text = args.state ?? '';
+      _postalCodeController.text = args.postalCode ?? '';
+      _countryController.text = args.country ?? '';
+      _notesController.text = args.notes ?? '';
     }
   }
 
@@ -68,8 +90,12 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
     _firstNameController.dispose();
     _middleNameController.dispose();
     _lastNameController.dispose();
+    for (final controller in _coOwnerControllers) {
+      controller.dispose();
+    }
     _primaryPhoneController.dispose();
     _mobilePhoneController.dispose();
+    _officePhoneController.dispose();
     _emailController.dispose();
     _companyNameController.dispose();
     _positionController.dispose();
@@ -98,8 +124,10 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
       _firstNameController.text = businessCardData.firstName ?? "";
       _middleNameController.text = businessCardData.middleName ?? "";
       _lastNameController.text = businessCardData.lastName ?? "";
+      _setCoOwnerControllers(businessCardData.coOwners);
       _primaryPhoneController.text = businessCardData.primaryPhone ?? "";
       _mobilePhoneController.text = businessCardData.mobilePhone ?? "";
+      _officePhoneController.text = businessCardData.officePhone ?? "";
       _emailController.text = businessCardData.email ?? "";
       _companyNameController.text = businessCardData.companyName ?? "";
       _positionController.text = businessCardData.position ?? "";
@@ -115,14 +143,51 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
     });
   }
 
+  void _setCoOwnerControllers(List<String> coOwners) {
+    for (final controller in _coOwnerControllers) {
+      controller.dispose();
+    }
+    _coOwnerControllers
+      ..clear()
+      ..addAll(coOwners
+          .where((owner) => owner.trim().isNotEmpty)
+          .map((owner) => TextEditingController(text: owner.trim())));
+  }
+
+  List<String> _coOwnersFromForm() {
+    return _coOwnerControllers
+        .map((controller) => controller.text.trim())
+        .where((owner) => owner.isNotEmpty)
+        .toList();
+  }
+
+  void _addCoOwnerField() {
+    setState(() {
+      _coOwnerControllers.add(TextEditingController());
+    });
+  }
+
+  void _removeCoOwnerField(int index) {
+    setState(() {
+      final controller = _coOwnerControllers.removeAt(index);
+      controller.dispose();
+    });
+  }
+
   /// Creates a BusinessCardModel from the form data
   BusinessCardModel? _getCardDetails() {
+    final card = _buildCardFromForm(validateContact: true);
+    if (card != null) card.savedToDraft = true;
+    return card;
+  }
+
+  BusinessCardModel? _buildCardFromForm({required bool validateContact}) {
     // Validate at least one contact method
     final bool hasContactMethod = _primaryPhoneController.text.isNotEmpty ||
         _mobilePhoneController.text.isNotEmpty ||
         _emailController.text.isNotEmpty;
 
-    if (!hasContactMethod) {
+    if (validateContact && !hasContactMethod) {
       showToast('Please provide at least one contact method (phone or email)');
       return null;
     }
@@ -136,12 +201,16 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
           : _middleNameController.text,
       lastName:
           _lastNameController.text.isEmpty ? null : _lastNameController.text,
+      coOwners: _coOwnersFromForm(),
       primaryPhone: _primaryPhoneController.text.isEmpty
           ? null
           : _primaryPhoneController.text,
       mobilePhone: _mobilePhoneController.text.isEmpty
           ? null
           : _mobilePhoneController.text,
+      officePhone: _officePhoneController.text.isEmpty
+          ? null
+          : _officePhoneController.text,
       email: _emailController.text.isEmpty ? null : _emailController.text,
       companyName: _companyNameController.text.isEmpty
           ? null
@@ -168,31 +237,7 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
 
     // Update business card list
     // _updateBusinessCardList(card);
-    card.savedToDraft = true;
     return card;
-  }
-
-  /// Updates the business card list in the service
-  void _updateBusinessCardList(BusinessCardModel card) {
-    final businessCardService = Get.find<BusinessCardService>();
-    final existingItems = businessCardService.businessCardList;
-    List<BusinessCardModel> newList = [];
-    bool isExisting = false;
-
-    for (final item in existingItems) {
-      if (item.id == card.id) {
-        isExisting = true;
-        newList.add(card);
-      } else {
-        newList.add(item);
-      }
-    }
-
-    if (!isExisting) {
-      newList.add(card);
-    }
-
-    businessCardService.setCardList(cardList: newList);
   }
 
   /// Handle save actions based on the save type
@@ -237,11 +282,7 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
       final frontImage = await _prepareFrontImage();
       if (frontImage == null) return;
 
-      // Step 2: Capture back image
-      // showToast('Please capture the back side of your card',
-      //     position: ToastPosition.center, duration: const Duration(seconds: 2));
-
-      final backImage = await ImageHandler.captureImage();
+      final backImage = await _pickBackSideImage();
       if (backImage == null) {
         showToast('No back image captured or selected');
         return;
@@ -258,13 +299,40 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
       if (combinedImage == null) return;
 
       // Step 4: Extract card details from combined image
-      await _extractAndUpdateCardData(combinedImage);
+      await _extractAndUpdateCardData(backImage, combinedImage);
     } catch (e) {
       debugPrint('Unexpected error in _addBackSideImage: ${e.toString()}');
       showToast('An unexpected error occurred');
     } finally {
       LoadingManager.dismissLoading();
     }
+  }
+
+  Future<Uint8List?> _pickBackSideImage() async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_rounded),
+              title: const Text('Capture back side'),
+              onTap: () => Navigator.pop(context, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_rounded),
+              title: const Text('Upload back side'),
+              onTap: () => Navigator.pop(context, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (source == null) return null;
+    final pickedImage = await ImagePicker().pickImage(source: source);
+    return pickedImage?.readAsBytes();
   }
 
   /// Prepares the front image by decoding it from base64
@@ -289,27 +357,24 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
   }
 
   /// Extracts card details from the combined image and updates the form data
-  Future<void> _extractAndUpdateCardData(Uint8List combinedImage) async {
+  Future<void> _extractAndUpdateCardData(
+      Uint8List backImage, Uint8List combinedImage) async {
     try {
       final generatedCard =
-          await captureAndExtractCardDetails(providedImage: combinedImage);
+          await captureAndExtractCardDetails(providedImage: backImage);
 
       if (generatedCard == null) {
         throw Exception('Could not extract card details');
       }
 
-      generatedCard.isBothSideIncluded = true;
+      final currentCard = _buildCardFromForm(validateContact: false) ?? _card!;
+      final mergedCard = _mergeBackSideData(
+        currentCard: currentCard,
+        backSideCard: generatedCard,
+        combinedImageBase64: base64Encode(combinedImage),
+      );
 
-      if (_card is BusinessCardModel) {
-        generatedCard.savedToContact = _card!.savedToContact;
-        generatedCard.savedToDraft = _card!.savedToDraft;
-        generatedCard.savedToOdoo = _card!.savedToOdoo;
-        generatedCard.leadId = _card!.leadId;
-        generatedCard.id = _card!.id;
-        // generatedCard.createdAt = _card!.createdAt;
-      }
-
-      _setData(businessCardData: generatedCard);
+      _setData(businessCardData: mergedCard);
 
       // final c = _getCardDetails();
 
@@ -321,6 +386,152 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
     } catch (e) {
       showToast('Error extracting card details: ${_truncateError(e)}');
     }
+  }
+
+  BusinessCardModel _mergeBackSideData({
+    required BusinessCardModel currentCard,
+    required BusinessCardModel backSideCard,
+    required String combinedImageBase64,
+  }) {
+    final notes = <String>[];
+
+    void addNote(String? value) {
+      final text = value?.trim();
+      if (text == null || text.isEmpty) return;
+      if (!notes.contains(text)) notes.add(text);
+    }
+
+    String? keepOrFill(String? current, String? incoming) {
+      final currentText = current?.trim();
+      final incomingText = incoming?.trim();
+      if (currentText == null || currentText.isEmpty) return incomingText;
+      return currentText;
+    }
+
+    String? keepNamePart(String? current, String? incoming) {
+      final currentText = current?.trim();
+      if (currentText == null || currentText.isEmpty) return incoming?.trim();
+      return currentText;
+    }
+
+    final currentPhones = [
+      currentCard.primaryPhone,
+      currentCard.mobilePhone,
+      currentCard.officePhone,
+    ];
+    final backPhones = [
+      backSideCard.primaryPhone,
+      backSideCard.mobilePhone,
+      backSideCard.officePhone,
+    ];
+    for (final phone in backPhones) {
+      final text = phone?.trim();
+      if (text == null || text.isEmpty) continue;
+      if (!currentPhones.any((p) => p?.trim() == text)) {
+        final emptyIndex =
+            currentPhones.indexWhere((p) => p == null || p.trim().isEmpty);
+        if (emptyIndex == -1) {
+          addNote(text);
+        } else {
+          currentPhones[emptyIndex] = text;
+        }
+      }
+    }
+
+    addNote(currentCard.notes);
+    addNote(backSideCard.notes);
+
+    final hasCurrentAddress = [
+      currentCard.street,
+      currentCard.city,
+      currentCard.state,
+      currentCard.postalCode,
+      currentCard.country,
+    ].any((part) => part?.trim().isNotEmpty == true);
+    final backAddress = [
+      backSideCard.street,
+      backSideCard.city,
+      backSideCard.state,
+      backSideCard.postalCode,
+      backSideCard.country,
+    ].where((part) => part?.trim().isNotEmpty == true).join(', ');
+    if (hasCurrentAddress) {
+      addNote(backAddress);
+    }
+
+    final coOwners = <String>[...currentCard.coOwners];
+    void addCoOwner(String? owner) {
+      final text = owner?.trim();
+      if (text == null || text.isEmpty) return;
+      final mainName = currentCard.fullName?.trim().toLowerCase();
+      if (mainName != null && text.toLowerCase() == mainName) return;
+      if (!coOwners
+          .any((existing) => existing.toLowerCase() == text.toLowerCase())) {
+        coOwners.add(text);
+      }
+    }
+
+    for (final owner in backSideCard.coOwners) {
+      addCoOwner(owner);
+    }
+    if (currentCard.fullName != null &&
+        backSideCard.fullName != null &&
+        currentCard.fullName!.trim().toLowerCase() !=
+            backSideCard.fullName!.trim().toLowerCase()) {
+      addCoOwner(backSideCard.fullName);
+    }
+
+    final mergedCard = BusinessCardModel(
+      id: currentCard.id,
+      image: combinedImageBase64,
+      title: keepOrFill(currentCard.title, backSideCard.title),
+      firstName: keepNamePart(currentCard.firstName, backSideCard.firstName),
+      middleName: keepNamePart(currentCard.middleName, backSideCard.middleName),
+      lastName: keepNamePart(currentCard.lastName, backSideCard.lastName),
+      coOwners: coOwners,
+      primaryPhone: currentPhones[0],
+      mobilePhone: currentPhones[1],
+      officePhone: currentPhones[2],
+      email: keepOrFill(currentCard.email, backSideCard.email),
+      companyName:
+          keepOrFill(currentCard.companyName, backSideCard.companyName),
+      position: keepOrFill(currentCard.position, backSideCard.position),
+      description:
+          keepOrFill(currentCard.description, backSideCard.description),
+      website: keepOrFill(currentCard.website, backSideCard.website),
+      industry: keepOrFill(currentCard.industry, backSideCard.industry),
+      street: hasCurrentAddress
+          ? currentCard.street
+          : keepOrFill(currentCard.street, backSideCard.street),
+      city: hasCurrentAddress
+          ? currentCard.city
+          : keepOrFill(currentCard.city, backSideCard.city),
+      state: hasCurrentAddress
+          ? currentCard.state
+          : keepOrFill(currentCard.state, backSideCard.state),
+      postalCode: hasCurrentAddress
+          ? currentCard.postalCode
+          : keepOrFill(currentCard.postalCode, backSideCard.postalCode),
+      country: hasCurrentAddress
+          ? currentCard.country
+          : keepOrFill(currentCard.country, backSideCard.country),
+      notes: notes.isEmpty ? null : notes.join('\n'),
+      leadId: currentCard.leadId,
+      savedToContact: currentCard.savedToContact,
+      savedToDraft: currentCard.savedToDraft,
+      savedToOdoo: currentCard.savedToOdoo,
+      isBothSideIncluded: true,
+      createdAt: currentCard.createdAt,
+      activityType: currentCard.activityType,
+      dueDate: currentCard.dueDate,
+      summary: currentCard.summary,
+      assignedTo: currentCard.assignedTo,
+      assignedToId: currentCard.assignedToId,
+      note: currentCard.note,
+      source: currentCard.source,
+    );
+
+    return mergedCard;
   }
 
   /// Truncates error messages to avoid overly long toast messages
@@ -427,6 +638,8 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
                   label: "Last Name",
                 ),
                 SizedBox(height: 10),
+                _buildCoOwnerFields(),
+                SizedBox(height: 10),
               ]),
               _buildFormSection(
                 "Contact Information",
@@ -442,6 +655,13 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
                     labelSeparate: true,
                     controller: _mobilePhoneController,
                     label: "Mobile Phone",
+                    keyboardType: TextInputType.phone,
+                  ),
+                  SizedBox(height: 10),
+                  CustomFormField(
+                    labelSeparate: true,
+                    controller: _officePhoneController,
+                    label: "Office Phone",
                     keyboardType: TextInputType.phone,
                   ),
                   SizedBox(height: 10),
@@ -548,7 +768,7 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
           ),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withOpacity(0.1),
+              color: Colors.black.withValues(alpha: 0.1),
               blurRadius: 10,
               offset: const Offset(0, -5),
             ),
@@ -601,6 +821,58 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
     );
   }
 
+  Widget _buildCoOwnerFields() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Additional Owners',
+                style: TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _addCoOwnerField,
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: const Text('Add Owner'),
+              style: TextButton.styleFrom(
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              ),
+            ),
+          ],
+        ),
+        if (_coOwnerControllers.isEmpty)
+          Text(
+            'No additional owners',
+            style: TextStyle(
+              color: Colors.white.withValues(alpha: 0.55),
+              fontSize: 12,
+            ),
+          )
+        else
+          ...List.generate(_coOwnerControllers.length, (index) {
+            return Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: CustomFormField(
+                labelSeparate: true,
+                controller: _coOwnerControllers[index],
+                label: 'Owner ${index + 2}',
+                prefixIcon: Icons.person_outline_rounded,
+                suffixWidget: IconButton(
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  tooltip: 'Remove owner',
+                  onPressed: () => _removeCoOwnerField(index),
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
   /// Helper method to build a form section
   Widget _buildFormSection(String title, List<Widget> fields) {
     return Column(
@@ -641,7 +913,8 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
             color: Colors.white,
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: Theme.of(context).colorScheme.primary.withOpacity(0.3),
+              color:
+                  Theme.of(context).colorScheme.primary.withValues(alpha: 0.3),
               width: 3,
             ),
           ),
@@ -665,8 +938,10 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
                   child: Container(
                     width: 2,
                     height: double.infinity,
-                    color:
-                        Theme.of(context).colorScheme.primary.withOpacity(0.7),
+                    color: Theme.of(context)
+                        .colorScheme
+                        .primary
+                        .withValues(alpha: 0.7),
                   ),
                 ),
 
@@ -692,8 +967,10 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
                 child: Container(
                   padding: const EdgeInsets.all(6),
                   decoration: BoxDecoration(
-                    color:
-                        Theme.of(context).colorScheme.primary.withOpacity(0.7),
+                    color: Theme.of(context)
+                        .colorScheme
+                        .primary
+                        .withValues(alpha: 0.7),
                     borderRadius: BorderRadius.circular(20),
                   ),
                   child: const Icon(
@@ -764,7 +1041,7 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.primary.withOpacity(0.7),
+        color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.7),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Text(
@@ -805,7 +1082,7 @@ class _AddCardFormScreenState extends State<AddCardFormScreen> {
             ),
             boxShadow: [
               BoxShadow(
-                color: baseColor.withOpacity(0.4),
+                color: baseColor.withValues(alpha: 0.4),
                 blurRadius: 6, // Reduced from 8
                 offset: const Offset(0, 2), // Reduced from Offset(0, 3)
               ),

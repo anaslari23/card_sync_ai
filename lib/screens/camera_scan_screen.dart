@@ -1,14 +1,22 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:math';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:image/image.dart' as img;
+import 'package:path_provider/path_provider.dart';
 
-import 'package:card_sync_ai/models/visiting_card_data.dart';
+import 'package:card_sync_ai/models/business_card_model.dart';
+import 'package:card_sync_ai/models/card_source.dart';
+import 'package:card_sync_ai/utils/colab_ocr_service.dart'
+    show ColabOcrResult, LocalOcrService, OcrWord;
+import 'package:card_sync_ai/utils/scan_logger.dart';
+import 'package:card_sync_ai/utils/smart_card_parser.dart';
 
 // ─────────────────────────────────────────────
 // Main Screen
@@ -30,12 +38,17 @@ class _CameraScanScreenState extends State<CameraScanScreen>
   final TextRecognizer _textRecognizer = TextRecognizer();
   bool _isProcessing = false;
   bool _hasCaptured = false;
+  bool _isStreaming = false;
+  InputImageRotation _lastInputRotation = InputImageRotation.rotation0deg;
 
   int _stabilityCount = 0;
   final int _stabilityThreshold = 5;
 
-  // Extracted card fields shown as overlay hints
-  VisitingCardData? _previewData;
+  // Live preview
+  BusinessCardModel? _previewData;
+
+  // Bounding boxes for live overlay
+  List<Rect> _screenSpaceBoxes = [];
 
   @override
   void initState() {
@@ -68,12 +81,55 @@ class _CameraScanScreenState extends State<CameraScanScreen>
     }
   }
 
-  void _startImageStream() {
+  Future<void> _startImageStream() async {
     if (_controller == null || !_controller!.value.isInitialized) return;
-    _controller!.startImageStream((CameraImage image) {
-      if (_isProcessing || _hasCaptured) return;
-      _processImage(image);
-    });
+    if (_isStreaming || _controller!.value.isStreamingImages) return;
+    try {
+      await _controller!.startImageStream((CameraImage image) {
+        if (_isProcessing || _hasCaptured) return;
+        _processImage(image);
+      });
+      _isStreaming = true;
+    } catch (e) {
+      debugPrint('Image stream start error: $e');
+      _isStreaming = _controller?.value.isStreamingImages ?? false;
+    }
+  }
+
+  Future<void> _stopImageStream() async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (!_isStreaming && !controller.value.isStreamingImages) return;
+    try {
+      await controller.stopImageStream();
+    } catch (e) {
+      debugPrint('Image stream stop error: $e');
+    } finally {
+      _isStreaming = false;
+    }
+  }
+
+  // Accepts a backend result only when it contains a believable name AND at
+  // least one contact detail (phone or email). This guards against the base
+  // LayoutLMv3 weights randomly labelling address tokens as NAME.
+  static bool _backendResultIsUsable(BusinessCardModel? card) {
+    if (card == null) return false;
+    final hasName = (card.firstName?.isNotEmpty ?? false) ||
+        (card.lastName?.isNotEmpty ?? false);
+    final hasContact = (card.primaryPhone?.isNotEmpty ?? false) ||
+        (card.mobilePhone?.isNotEmpty ?? false) ||
+        (card.email?.isNotEmpty ?? false);
+    return hasName && hasContact;
+  }
+
+  Future<void> _resetForRescan() async {
+    _hasCaptured = false;
+    _isProcessing = false;
+    _stabilityCount = 0;
+    _screenSpaceBoxes = [];
+    _previewData = null;
+    if (mounted) setState(() {});
+    await _startImageStream();
   }
 
   // ── Image format builder ─────────────────────
@@ -82,8 +138,8 @@ class _CameraScanScreenState extends State<CameraScanScreen>
     final rotation =
         InputImageRotationValue.fromRawValue(camera.sensorOrientation) ??
             InputImageRotation.rotation0deg;
+    _lastInputRotation = rotation;
 
-    // Android: convert YUV_420_888 → NV21 manually
     if (Platform.isAndroid) {
       try {
         final yPlane = image.planes[0];
@@ -94,10 +150,8 @@ class _CameraScanScreenState extends State<CameraScanScreen>
         final int uvSize = image.width * image.height ~/ 2;
         final nv21 = Uint8List(ySize + uvSize);
 
-        // Copy Y plane
         nv21.setRange(0, ySize, yPlane.bytes);
 
-        // Interleave V and U bytes (NV21 = Y + VU)
         int uvIndex = ySize;
         final int uvPixelStride = uPlane.bytesPerPixel ?? 1;
         final int uvRowStride = uPlane.bytesPerRow;
@@ -110,8 +164,8 @@ class _CameraScanScreenState extends State<CameraScanScreen>
             if (uvIndex + 1 < nv21.length &&
                 bufferIndex < vPlane.bytes.length &&
                 bufferIndex < uPlane.bytes.length) {
-              nv21[uvIndex++] = vPlane.bytes[bufferIndex]; // V
-              nv21[uvIndex++] = uPlane.bytes[bufferIndex]; // U
+              nv21[uvIndex++] = vPlane.bytes[bufferIndex];
+              nv21[uvIndex++] = uPlane.bytes[bufferIndex];
             }
           }
         }
@@ -131,7 +185,6 @@ class _CameraScanScreenState extends State<CameraScanScreen>
       }
     }
 
-    // iOS: bgra8888 — single plane, use directly
     if (Platform.isIOS) {
       final plane = image.planes[0];
       return InputImage.fromBytes(
@@ -148,15 +201,151 @@ class _CameraScanScreenState extends State<CameraScanScreen>
     return null;
   }
 
+  // ── Coordinate transform ─────────────────────
+  // Transforms a bounding box from camera image coordinates to screen coordinates.
+  // Uses the same cover-fit math as the full-screen CameraPreview.
+  List<Rect> _transformBoxesToScreen(
+      List<Rect> imageBoxes, Size imageSize, Size previewSize) {
+    if (imageBoxes.isEmpty) return const [];
+
+    final rotations = <InputImageRotation>[
+      _lastInputRotation,
+      InputImageRotation.rotation0deg,
+      InputImageRotation.rotation90deg,
+      InputImageRotation.rotation270deg,
+      InputImageRotation.rotation180deg,
+    ];
+
+    List<Rect> bestBoxes = const [];
+    var bestScore = -double.infinity;
+    for (final rotation in rotations.toSet()) {
+      final mapped = _mapBoxesForRotation(
+        imageBoxes,
+        imageSize,
+        previewSize,
+        rotation,
+      );
+      final score = _scoreOverlayBoxes(mapped, previewSize);
+      if (score > bestScore) {
+        bestScore = score;
+        bestBoxes = mapped;
+      }
+    }
+
+    return bestBoxes;
+  }
+
+  List<Rect> _mapBoxesForRotation(
+    List<Rect> imageBoxes,
+    Size imageSize,
+    Size previewSize,
+    InputImageRotation rotation,
+  ) {
+    final displaySize = _rotatedImageSize(imageSize, rotation);
+    final double scale = max(previewSize.width / displaySize.width,
+        previewSize.height / displaySize.height);
+    final double ox = (previewSize.width - displaySize.width * scale) / 2;
+    final double oy = (previewSize.height - displaySize.height * scale) / 2;
+
+    return imageBoxes.map((rawBox) {
+      final box = _rotateImageRect(rawBox, imageSize, rotation);
+      return Rect.fromLTRB(
+        box.left * scale + ox,
+        box.top * scale + oy,
+        box.right * scale + ox,
+        box.bottom * scale + oy,
+      );
+    }).toList();
+  }
+
+  double _scoreOverlayBoxes(List<Rect> boxes, Size previewSize) {
+    if (boxes.isEmpty) return -double.infinity;
+    final screen = Offset.zero & previewSize;
+    final scanArea = Rect.fromLTWH(
+      previewSize.width * 0.06,
+      previewSize.height * 0.22,
+      previewSize.width * 0.88,
+      previewSize.height * 0.52,
+    );
+    final center = scanArea.center;
+
+    var score = 0.0;
+    for (final box in boxes) {
+      final clipped = box.intersect(screen);
+      if (clipped.isEmpty) {
+        score -= 80;
+        continue;
+      }
+
+      final visibleRatio =
+          clipped.width * clipped.height / max(1.0, box.width * box.height);
+      score += visibleRatio * 40;
+      if (scanArea.overlaps(clipped)) score += 30;
+
+      final distance = (clipped.center - center).distance;
+      final normalizedDistance =
+          distance / max(previewSize.width, previewSize.height);
+      score -= normalizedDistance * 35;
+
+      if (box.left < 0 ||
+          box.top < 0 ||
+          box.right > previewSize.width ||
+          box.bottom > previewSize.height) {
+        score -= 20;
+      }
+    }
+    return score / boxes.length;
+  }
+
+  Size _rotatedImageSize(Size imageSize, InputImageRotation rotation) {
+    switch (rotation) {
+      case InputImageRotation.rotation90deg:
+      case InputImageRotation.rotation270deg:
+        return Size(imageSize.height, imageSize.width);
+      case InputImageRotation.rotation0deg:
+      case InputImageRotation.rotation180deg:
+        return imageSize;
+    }
+  }
+
+  Rect _rotateImageRect(
+    Rect box,
+    Size imageSize,
+    InputImageRotation rotation,
+  ) {
+    switch (rotation) {
+      case InputImageRotation.rotation90deg:
+        return Rect.fromLTRB(
+          imageSize.height - box.bottom,
+          box.left,
+          imageSize.height - box.top,
+          box.right,
+        );
+      case InputImageRotation.rotation180deg:
+        return Rect.fromLTRB(
+          imageSize.width - box.right,
+          imageSize.height - box.bottom,
+          imageSize.width - box.left,
+          imageSize.height - box.top,
+        );
+      case InputImageRotation.rotation270deg:
+        return Rect.fromLTRB(
+          box.top,
+          imageSize.width - box.right,
+          box.bottom,
+          imageSize.width - box.left,
+        );
+      case InputImageRotation.rotation0deg:
+        return box;
+    }
+  }
+
   // ── Frame processing + OCR ───────────────────
   Future<void> _processImage(CameraImage image) async {
     _isProcessing = true;
     try {
       final InputImage? inputImage = _buildInputImage(image);
-      if (inputImage == null) {
-        debugPrint('No valid image data available for processing');
-        return;
-      }
+      if (inputImage == null) return;
 
       final RecognizedText recognized =
           await _textRecognizer.processImage(inputImage);
@@ -164,12 +353,31 @@ class _CameraScanScreenState extends State<CameraScanScreen>
       if (!mounted || _hasCaptured) return;
 
       final text = recognized.text.trim();
+
+      // Update bounding boxes for live overlay
+      final imageSize = Size(image.width.toDouble(), image.height.toDouble());
+
+      // Collect image-space boxes from all blocks
+      final rawBoxes = recognized.blocks.map((b) => b.boundingBox).toList();
+
+      if (rawBoxes.isNotEmpty) {
+        final screenSize = MediaQuery.sizeOf(context);
+        final screenBoxes =
+            _transformBoxesToScreen(rawBoxes, imageSize, screenSize);
+        if (mounted && !_hasCaptured) {
+          setState(() => _screenSpaceBoxes = screenBoxes);
+        }
+      }
+
       if (text.length > 10) {
         _stabilityCount++;
 
-        // Show a live preview of parsed fields while stabilising
         if (_stabilityCount >= 2) {
-          final preview = _parseCardFields(text);
+          final preview = SmartCardParser.parse(
+            recognized,
+            imageSize: imageSize,
+            source: CardSource.camera,
+          );
           if (mounted) setState(() => _previewData = preview);
         }
 
@@ -178,105 +386,18 @@ class _CameraScanScreenState extends State<CameraScanScreen>
         }
       } else {
         _stabilityCount = 0;
-        if (mounted) setState(() => _previewData = null);
+        if (mounted) {
+          setState(() {
+            _previewData = null;
+            _screenSpaceBoxes = [];
+          });
+        }
       }
     } catch (e) {
       debugPrint('Error processing image: $e');
     } finally {
       _isProcessing = false;
     }
-  }
-
-  // ── Field parser ─────────────────────────────
-  VisitingCardData _parseCardFields(String text) {
-    final lines = text
-        .split('\n')
-        .map((l) => l.trim())
-        .where((l) => l.isNotEmpty)
-        .toList();
-
-    // Regexes
-    final emailRx = RegExp(r'[\w.+-]+@[\w-]+\.[a-zA-Z]{2,}');
-    final phoneRx = RegExp(r'(\+?\d[\d\s\-().]{7,}\d)');
-    final websiteRx = RegExp(r'(https?://|www\.)[^\s]+', caseSensitive: false);
-
-    // Designation keywords
-    final designationKeywords = [
-      'manager',
-      'director',
-      'ceo',
-      'cto',
-      'coo',
-      'founder',
-      'co-founder',
-      'president',
-      'vp',
-      'engineer',
-      'developer',
-      'designer',
-      'analyst',
-      'consultant',
-      'executive',
-      'officer',
-      'head',
-      'lead',
-      'senior',
-      'junior',
-      'associate',
-      'partner',
-      'advisor',
-      'architect',
-      'specialist',
-    ];
-
-    String? email, phone, website, name, designation, company, address;
-
-    for (final line in lines) {
-      if (email == null && emailRx.hasMatch(line)) {
-        email = emailRx.firstMatch(line)!.group(0);
-        continue;
-      }
-      if (website == null && websiteRx.hasMatch(line)) {
-        website = websiteRx.firstMatch(line)!.group(0);
-        continue;
-      }
-      if (phone == null && phoneRx.hasMatch(line)) {
-        phone = phoneRx.firstMatch(line)!.group(0)?.trim();
-        continue;
-      }
-    }
-
-    // Name: usually first clean line (no digits, not too long)
-    for (final line in lines) {
-      if (line.contains('@') || websiteRx.hasMatch(line)) continue;
-      if (phoneRx.hasMatch(line)) continue;
-      if (RegExp(r'\d').hasMatch(line)) continue;
-      if (line.length < 3 || line.length > 40) continue;
-
-      final lower = line.toLowerCase();
-      final isDesignation = designationKeywords.any((kw) => lower.contains(kw));
-
-      if (name == null && !isDesignation) {
-        name = line;
-      } else if (designation == null && isDesignation) {
-        designation = line;
-      } else if (company == null && name != null && designation != null) {
-        company = line;
-      } else if (address == null && company != null) {
-        address = line;
-      }
-    }
-
-    return VisitingCardData(
-      name: name,
-      designation: designation,
-      phone: phone,
-      email: email,
-      company: company,
-      website: website,
-      address: address,
-      rawText: text,
-    );
   }
 
   // ── Capture ──────────────────────────────────
@@ -286,27 +407,677 @@ class _CameraScanScreenState extends State<CameraScanScreen>
 
     try {
       HapticFeedback.mediumImpact();
+      final screenSize = MediaQuery.sizeOf(context);
+      await _stopImageStream();
+      _isProcessing = false;
+      _screenSpaceBoxes = [];
+      if (mounted) setState(() {});
+
+      ScanLogger.instance.clear();
+      ScanLogger.instance.info('Capture', 'Shutter triggered');
+
       final XFile file = await _controller!.takePicture();
-      final bytes = await file.readAsBytes();
+      final rawBytes = await file.readAsBytes();
+      ScanLogger.instance
+          .info('Capture', 'Raw image: ${rawBytes.length ~/ 1024} KB');
+
+      // 1. Crop to the detected card, falling back to the guide frame if needed.
+      final (croppedBytes, croppedSize) =
+          await _cropToCardCutout(rawBytes, screenSize);
+      final croppedB64 = base64Encode(croppedBytes);
+      ScanLogger.instance.info(
+          'Capture',
+          'Cropped: ${croppedBytes.length ~/ 1024} KB  '
+              '${croppedSize.width.toInt()}×${croppedSize.height.toInt()}px');
+
+      // 2. Preprocess + ML Kit OCR (fully on-device, no network)
+      final processedBytes = await _preprocessForOcr(croppedBytes);
+
+      final tempDir = await getTemporaryDirectory();
+      final tempFile = File('${tempDir.path}/card_crop.jpg');
+      await tempFile.writeAsBytes(processedBytes);
+
+      final croppedInput = InputImage.fromFilePath(tempFile.path);
+      final RecognizedText recognized =
+          await _textRecognizer.processImage(croppedInput);
+
+      final totalLines =
+          recognized.blocks.fold(0, (sum, b) => sum + b.lines.length);
+      ScanLogger.instance.info('MLKit',
+          '${recognized.blocks.length} blocks  $totalLines lines detected');
+      for (final b in recognized.blocks) {
+        for (final line in b.lines) {
+          ScanLogger.instance.info('OCR', '"${line.text}"');
+        }
+      }
+
+      ScanLogger.instance.info('Parser', '── Field classification (MLP) ──');
+      final BusinessCardModel mlkitCard = SmartCardParser.parse(
+        recognized,
+        imageSize: croppedSize.isEmpty ? null : croppedSize,
+        imageBase64: croppedB64,
+        source: CardSource.camera,
+      );
+
+      // Try the local FastAPI backend (LayoutLMv3).
+      // Quick 2-second availability check first to avoid a 15-second hang
+      // when the server is not running.
+      BusinessCardModel card = mlkitCard;
+      final backendAvailable = await LocalOcrService.instance.isAvailable();
+      if (backendAvailable) {
+        ScanLogger.instance.info('Backend', 'Server reachable — calling /scan …');
+        final BusinessCardModel? backendCard =
+            await LocalOcrService.instance.scan(processedBytes, source: CardSource.camera);
+        if (_backendResultIsUsable(backendCard)) {
+          ScanLogger.instance.success('Backend', 'Backend result used ✓');
+          card = backendCard!.copyWith(
+            image: mlkitCard.image,
+            // Prefer on-device notes (richer text) over backend's sparse output.
+            notes: mlkitCard.notes ?? backendCard.notes,
+          );
+        } else {
+          ScanLogger.instance.info('Backend', 'Backend result insufficient — using on-device result');
+        }
+      } else {
+        ScanLogger.instance.info('Backend', 'Server not reachable — using on-device result');
+      }
+
+      // ML Kit boxes are in the preprocessed (upscaled) image space.
+      // Scale them back to original crop dimensions for the review screen overlay.
+      final scaleBack =
+          (croppedSize.width > 0 && processedBytes.length > croppedBytes.length)
+              ? croppedSize.width / 1600.0
+              : 1.0;
+
+      final ColabOcrResult colabResult = ColabOcrResult(
+        success: true,
+        words: recognized.blocks
+            .expand((b) => b.lines.map((l) {
+                  final box = l.boundingBox;
+                  return OcrWord(
+                    text: l.text,
+                    confidence: 1.0,
+                    box: [
+                      [
+                        (box.left * scaleBack).round(),
+                        (box.top * scaleBack).round()
+                      ],
+                      [
+                        (box.right * scaleBack).round(),
+                        (box.top * scaleBack).round()
+                      ],
+                      [
+                        (box.right * scaleBack).round(),
+                        (box.bottom * scaleBack).round()
+                      ],
+                      [
+                        (box.left * scaleBack).round(),
+                        (box.bottom * scaleBack).round()
+                      ],
+                    ],
+                  );
+                }))
+            .toList(),
+        imageWidth: croppedSize.width.toInt(),
+        imageHeight: croppedSize.height.toInt(),
+        processedImage: croppedBytes,
+      );
+
+      // Log final field assignments
+      ScanLogger.instance.success('Fields', 'name="${card.fullName ?? '-'}"');
+      ScanLogger.instance
+          .success('Fields', 'company="${card.companyName ?? '-'}"');
+      ScanLogger.instance
+          .success('Fields', 'designation="${card.position ?? '-'}"');
+      ScanLogger.instance.success(
+          'Fields',
+          'phone="${card.primaryPhone ?? '-'}"  '
+              'mobile="${card.mobilePhone ?? '-'}"  '
+              'office="${card.officePhone ?? '-'}"');
+      ScanLogger.instance.success('Fields', 'email="${card.email ?? '-'}"');
+      ScanLogger.instance.success('Fields', 'website="${card.website ?? '-'}"');
+      if (card.street != null || card.city != null) {
+        ScanLogger.instance.success(
+            'Fields',
+            'address="${[
+              card.street,
+              card.city,
+              card.state
+            ].whereType<String>().join(', ')}"');
+      }
+      if (card.notes != null) {
+        ScanLogger.instance.info('Fields', 'notes="${card.notes}"');
+      }
 
       if (mounted) {
-        // Return both bytes AND parsed card data
-        Get.back(result: {
-          'bytes': bytes,
-          'cardData': _previewData,
-        });
+        final result = await Get.toNamed(
+          '/card-review',
+          arguments: {
+            'colabResult': colabResult,
+            'card': card,
+          },
+        );
+
+        if (result == 'rescan') {
+          await _resetForRescan();
+        }
       }
     } catch (e) {
       debugPrint('Error capturing image: $e');
-      _hasCaptured = false;
-      _stabilityCount = 0;
+      await _resetForRescan();
     }
+  }
+
+  // ── OCR preprocessing ─────────────────────────────────────────────────────
+  // Applied BEFORE passing the cropped image to ML Kit.
+  // Steps (in order of impact):
+  //   1. Upscale to ≥1600 px wide  — ML Kit accuracy jumps significantly on
+  //      larger images; most card crops come out at ~800–1000 px.
+  //   2. Sharpen                   — tightens blurry character edges caused by
+  //      camera optics and JPEG compression.
+  //   3. Contrast boost            — lifts faint/coloured text off backgrounds.
+  // Grayscale is intentionally skipped: coloured text (orange, red, blue) can
+  // lose contrast vs the background when converted to grey.
+  Future<Uint8List> _preprocessForOcr(Uint8List bytes) async {
+    try {
+      img.Image? image = img.decodeJpg(bytes);
+      if (image == null) return bytes;
+
+      // 1. Upscale — cubic keeps character edges smooth
+      if (image.width < 1600) {
+        final scale = 1600 / image.width;
+        image = img.copyResize(
+          image,
+          width: 1600,
+          height: (image.height * scale).round(),
+          interpolation: img.Interpolation.cubic,
+        );
+        ScanLogger.instance
+            .info('Preprocess', 'Upscaled to ${image.width}×${image.height}');
+      }
+
+      // 2. Sharpen — emphasises character edges
+      image = img.convolution(
+        image,
+        filter: [0, -1, 0, -1, 5, -1, 0, -1, 0],
+      );
+
+      // 3. Contrast boost — helps faint / coloured text stand out
+      image = img.adjustColor(image, contrast: 1.35);
+
+      final result = Uint8List.fromList(img.encodeJpg(image, quality: 95));
+      ScanLogger.instance
+          .info('Preprocess', 'Done — ${result.length ~/ 1024} KB');
+      return result;
+    } catch (e) {
+      ScanLogger.instance.warn('Preprocess', 'Failed: $e — using raw crop');
+      return bytes;
+    }
+  }
+
+  // ── Crop to detected card ─────────────────────
+  // Returns (croppedBytes, croppedSize) so callers can pass size to the parser.
+  Future<(Uint8List, Size)> _cropToCardCutout(
+      Uint8List bytes, Size screenSize) async {
+    try {
+      final img.Image? decoded = img.decodeJpg(bytes);
+      if (decoded == null) return (bytes, Size.zero);
+
+      final img.Image oriented = img.bakeOrientation(decoded);
+      final _DetectedCard? detectedCard = _detectCard(oriented);
+      if (detectedCard != null) {
+        final img.Image cropped = _rectifyDetectedCard(
+          oriented,
+          detectedCard,
+        );
+
+        final croppedBytes =
+            Uint8List.fromList(img.encodeJpg(cropped, quality: 92));
+        ScanLogger.instance.success(
+            'Crop',
+            detectedCard.isPerspectiveCorrected
+                ? 'Perspective card crop ${cropped.width}×${cropped.height}'
+                : 'Auto card crop ${cropped.width}×${cropped.height}');
+        return (
+          croppedBytes,
+          Size(cropped.width.toDouble(), cropped.height.toDouble())
+        );
+      }
+
+      ScanLogger.instance
+          .warn('Crop', 'Auto card crop failed — using guide frame fallback');
+
+      final double sw = screenSize.width;
+      final double sh = screenSize.height;
+      final double cardW = sw * 0.88;
+      final double cardH = cardW * (2 / 3.5);
+      final double cutL = (sw - cardW) / 2;
+      final double cutT = (sh - cardH) / 2;
+
+      final double imgW = oriented.width.toDouble();
+      final double imgH = oriented.height.toDouble();
+      final double scale = min(sw / imgW, sh / imgH);
+      final double ox = (sw - imgW * scale) / 2;
+      final double oy = (sh - imgH * scale) / 2;
+
+      final int cx = ((cutL - ox) / scale).round().clamp(0, oriented.width - 1);
+      final int cy =
+          ((cutT - oy) / scale).round().clamp(0, oriented.height - 1);
+      final int cw = (cardW / scale).round().clamp(1, oriented.width - cx);
+      final int ch = (cardH / scale).round().clamp(1, oriented.height - cy);
+
+      final img.Image cropped =
+          img.copyCrop(oriented, x: cx, y: cy, width: cw, height: ch);
+
+      final croppedBytes =
+          Uint8List.fromList(img.encodeJpg(cropped, quality: 92));
+      return (croppedBytes, Size(cw.toDouble(), ch.toDouble()));
+    } catch (e) {
+      debugPrint('Crop error: $e');
+      return (bytes, Size.zero);
+    }
+  }
+
+  _DetectedCard? _detectCard(img.Image image) {
+    final int maxSide = max(image.width, image.height);
+    final double scale = maxSide > 900 ? 900 / maxSide : 1.0;
+    final img.Image sample = scale < 1.0
+        ? img.copyResize(
+            image,
+            width: (image.width * scale).round(),
+            height: (image.height * scale).round(),
+            interpolation: img.Interpolation.average,
+          )
+        : image;
+
+    final background = _estimateBackgroundColor(sample);
+    final int w = sample.width;
+    final int h = sample.height;
+    final rowCounts = List<int>.filled(h, 0);
+    final colCounts = List<int>.filled(w, 0);
+    final mask = List<Uint8List>.generate(h, (_) => Uint8List(w));
+
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        final pixel = sample.getPixel(x, y);
+        if (!_isLikelyCardPixel(pixel, background)) continue;
+        mask[y][x] = 1;
+        rowCounts[y]++;
+        colCounts[x]++;
+      }
+    }
+
+    final component = _largestCardLikeComponent(mask, w, h);
+    final int? top;
+    final int? bottom;
+    final int? left;
+    final int? right;
+    if (component != null) {
+      top = component.top;
+      bottom = component.bottom;
+      left = component.left;
+      right = component.right;
+      ScanLogger.instance.info(
+          'Crop',
+          'Card component ${component.width}×${component.height} '
+              'pixels=${component.pixelCount}');
+    } else {
+      final int minRowPixels = max(8, (w * 0.10).round());
+      final int minColPixels = max(8, (h * 0.08).round());
+      top = _firstDenseIndex(rowCounts, minRowPixels);
+      bottom = _lastDenseIndex(rowCounts, minRowPixels);
+      left = _firstDenseIndex(colCounts, minColPixels);
+      right = _lastDenseIndex(colCounts, minColPixels);
+    }
+    if (top == null || bottom == null || left == null || right == null) {
+      return null;
+    }
+
+    final sampleRect = Rect.fromLTRB(
+      left.toDouble(),
+      top.toDouble(),
+      (right + 1).toDouble(),
+      (bottom + 1).toDouble(),
+    );
+    final sampleCorners = _estimateCardCorners(mask, sampleRect);
+    final rectifiedCorners = sampleCorners == null
+        ? null
+        : _scaleAndPadCorners(
+            sampleCorners,
+            1 / scale,
+            image.width.toDouble(),
+            image.height.toDouble(),
+          );
+
+    var detectedRect = Rect.fromLTRB(
+      left / scale,
+      top / scale,
+      (right + 1) / scale,
+      (bottom + 1) / scale,
+    ).inflate(18 / scale);
+
+    detectedRect = Rect.fromLTRB(
+      detectedRect.left.clamp(0, image.width - 1).toDouble(),
+      detectedRect.top.clamp(0, image.height - 1).toDouble(),
+      detectedRect.right.clamp(1, image.width).toDouble(),
+      detectedRect.bottom.clamp(1, image.height).toDouble(),
+    );
+
+    if (detectedRect.width < image.width * 0.25 ||
+        detectedRect.height < image.height * 0.10) {
+      return null;
+    }
+
+    final aspect = detectedRect.width / detectedRect.height;
+    final areaRatio = (detectedRect.width * detectedRect.height) /
+        (image.width.toDouble() * image.height.toDouble());
+    if (aspect < 1.15 ||
+        aspect > 2.45 ||
+        areaRatio < 0.04 ||
+        areaRatio > 0.85) {
+      return null;
+    }
+
+    return _DetectedCard(
+      bounds: detectedRect,
+      corners: rectifiedCorners,
+    );
+  }
+
+  _MaskComponent? _largestCardLikeComponent(
+    List<Uint8List> mask,
+    int width,
+    int height,
+  ) {
+    final visited = Uint8List(width * height);
+    _MaskComponent? best;
+
+    for (var y = 0; y < height; y++) {
+      for (var x = 0; x < width; x++) {
+        final start = y * width + x;
+        if (mask[y][x] == 0 || visited[start] == 1) continue;
+
+        final component = _floodComponent(mask, visited, width, height, x, y);
+        final componentArea = component.width * component.height;
+        final imageArea = width * height;
+        final aspect = component.width / component.height;
+        final fillRatio = component.pixelCount / componentArea;
+        final areaRatio = componentArea / imageArea;
+
+        final isCardLike = component.width >= width * 0.25 &&
+            component.height >= height * 0.08 &&
+            aspect >= 1.15 &&
+            aspect <= 2.55 &&
+            areaRatio >= 0.035 &&
+            areaRatio <= 0.85 &&
+            fillRatio >= 0.18;
+
+        if (!isCardLike) continue;
+        if (best == null || component.pixelCount > best.pixelCount) {
+          best = component;
+        }
+      }
+    }
+
+    return best;
+  }
+
+  _MaskComponent _floodComponent(
+    List<Uint8List> mask,
+    Uint8List visited,
+    int width,
+    int height,
+    int startX,
+    int startY,
+  ) {
+    final queue = <int>[startY * width + startX];
+    visited[startY * width + startX] = 1;
+
+    var cursor = 0;
+    var left = startX;
+    var right = startX;
+    var top = startY;
+    var bottom = startY;
+    var count = 0;
+
+    while (cursor < queue.length) {
+      final index = queue[cursor++];
+      final x = index % width;
+      final y = index ~/ width;
+      count++;
+      if (x < left) left = x;
+      if (x > right) right = x;
+      if (y < top) top = y;
+      if (y > bottom) bottom = y;
+
+      void push(int nx, int ny) {
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) return;
+        if (mask[ny][nx] == 0) return;
+        final nextIndex = ny * width + nx;
+        if (visited[nextIndex] == 1) return;
+        visited[nextIndex] = 1;
+        queue.add(nextIndex);
+      }
+
+      push(x + 1, y);
+      push(x - 1, y);
+      push(x, y + 1);
+      push(x, y - 1);
+    }
+
+    return _MaskComponent(
+      left: left,
+      top: top,
+      right: right,
+      bottom: bottom,
+      pixelCount: count,
+    );
+  }
+
+  List<Offset>? _estimateCardCorners(List<Uint8List> mask, Rect rect) {
+    Offset? topLeft;
+    Offset? topRight;
+    Offset? bottomLeft;
+    Offset? bottomRight;
+    var minSum = double.infinity;
+    var maxSum = -double.infinity;
+    var minDiff = double.infinity;
+    var maxDiff = -double.infinity;
+
+    final left = rect.left.floor().clamp(0, mask.first.length - 1);
+    final right = rect.right.ceil().clamp(1, mask.first.length);
+    final top = rect.top.floor().clamp(0, mask.length - 1);
+    final bottom = rect.bottom.ceil().clamp(1, mask.length);
+
+    for (var y = top; y < bottom; y++) {
+      for (var x = left; x < right; x++) {
+        if (mask[y][x] == 0) continue;
+        final sum = x + y.toDouble();
+        final diff = x - y.toDouble();
+        final point = Offset(x.toDouble(), y.toDouble());
+        if (sum < minSum) {
+          minSum = sum;
+          topLeft = point;
+        }
+        if (sum > maxSum) {
+          maxSum = sum;
+          bottomRight = point;
+        }
+        if (diff < minDiff) {
+          minDiff = diff;
+          bottomLeft = point;
+        }
+        if (diff > maxDiff) {
+          maxDiff = diff;
+          topRight = point;
+        }
+      }
+    }
+
+    if (topLeft == null ||
+        topRight == null ||
+        bottomRight == null ||
+        bottomLeft == null) {
+      return null;
+    }
+
+    final corners = [topLeft, topRight, bottomRight, bottomLeft];
+    final topEdge = (topRight - topLeft).distance;
+    final bottomEdge = (bottomRight - bottomLeft).distance;
+    final leftEdge = (bottomLeft - topLeft).distance;
+    final rightEdge = (bottomRight - topRight).distance;
+    if ([topEdge, bottomEdge, leftEdge, rightEdge].any((edge) => edge < 20)) {
+      return null;
+    }
+
+    final width = max(topEdge, bottomEdge);
+    final height = max(leftEdge, rightEdge);
+    final aspect = width / height;
+    if (aspect < 1.15 || aspect > 2.45) return null;
+
+    return corners;
+  }
+
+  List<Offset> _scaleAndPadCorners(
+    List<Offset> corners,
+    double scale,
+    double maxWidth,
+    double maxHeight,
+  ) {
+    final scaled = corners.map((point) => point * scale).toList();
+    final center = scaled.reduce((a, b) => a + b) / scaled.length.toDouble();
+    const padding = 18.0;
+    return scaled.map((point) {
+      final vector = point - center;
+      final distance = vector.distance;
+      if (distance == 0) return point;
+      final expanded = point + vector / distance * padding;
+      return Offset(
+        expanded.dx.clamp(0, maxWidth - 1).toDouble(),
+        expanded.dy.clamp(0, maxHeight - 1).toDouble(),
+      );
+    }).toList();
+  }
+
+  img.Image _rectifyDetectedCard(img.Image image, _DetectedCard detected) {
+    final corners = detected.corners;
+    if (corners == null) {
+      return img.copyCrop(
+        image,
+        x: detected.bounds.left.round(),
+        y: detected.bounds.top.round(),
+        width: detected.bounds.width.round(),
+        height: detected.bounds.height.round(),
+      );
+    }
+
+    final topWidth = (corners[1] - corners[0]).distance;
+    final bottomWidth = (corners[2] - corners[3]).distance;
+    final leftHeight = (corners[3] - corners[0]).distance;
+    final rightHeight = (corners[2] - corners[1]).distance;
+    final targetWidth = max(topWidth, bottomWidth).round().clamp(320, 2200);
+    final targetHeight = max(leftHeight, rightHeight).round().clamp(180, 1400);
+
+    return img.copyRectify(
+      image,
+      topLeft: img.Point(corners[0].dx, corners[0].dy),
+      topRight: img.Point(corners[1].dx, corners[1].dy),
+      bottomRight: img.Point(corners[2].dx, corners[2].dy),
+      bottomLeft: img.Point(corners[3].dx, corners[3].dy),
+      interpolation: img.Interpolation.linear,
+      toImage: img.Image(width: targetWidth, height: targetHeight),
+    );
+  }
+
+  ({double r, double g, double b, double luma}) _estimateBackgroundColor(
+      img.Image image) {
+    final samples = <img.Pixel>[];
+    final int w = image.width;
+    final int h = image.height;
+    final points = [
+      Offset(w * 0.05, h * 0.05),
+      Offset(w * 0.50, h * 0.05),
+      Offset(w * 0.95, h * 0.05),
+      Offset(w * 0.05, h * 0.50),
+      Offset(w * 0.95, h * 0.50),
+      Offset(w * 0.05, h * 0.95),
+      Offset(w * 0.50, h * 0.95),
+      Offset(w * 0.95, h * 0.95),
+    ];
+
+    for (final p in points) {
+      final x = p.dx.round().clamp(0, w - 1);
+      final y = p.dy.round().clamp(0, h - 1);
+      samples.add(image.getPixel(x, y));
+    }
+
+    double avg(num Function(img.Pixel p) channel) =>
+        samples.map(channel).reduce((a, b) => a + b) / samples.length;
+
+    final r = avg((p) => p.r);
+    final g = avg((p) => p.g);
+    final b = avg((p) => p.b);
+    return (r: r, g: g, b: b, luma: _luma(r, g, b));
+  }
+
+  bool _isLikelyCardPixel(
+    img.Pixel pixel,
+    ({double r, double g, double b, double luma}) background,
+  ) {
+    final r = pixel.r.toDouble();
+    final g = pixel.g.toDouble();
+    final b = pixel.b.toDouble();
+    final luma = _luma(r, g, b);
+    final colorDistance = sqrt(
+      pow(r - background.r, 2) +
+          pow(g - background.g, 2) +
+          pow(b - background.b, 2),
+    );
+
+    final saturation = _saturation(r, g, b);
+    final backgroundSaturation =
+        _saturation(background.r, background.g, background.b);
+
+    return colorDistance > 38 ||
+        (luma - background.luma).abs() > 34 ||
+        (luma > 145 && background.luma < 120) ||
+        (saturation - backgroundSaturation).abs() > 0.22;
+  }
+
+  int? _firstDenseIndex(List<int> counts, int threshold) {
+    for (var i = 0; i < counts.length; i++) {
+      final windowEnd = min(counts.length, i + 5);
+      final dense = counts.sublist(i, windowEnd).where((c) => c >= threshold);
+      if (dense.length >= 3) return i;
+    }
+    return null;
+  }
+
+  int? _lastDenseIndex(List<int> counts, int threshold) {
+    for (var i = counts.length - 1; i >= 0; i--) {
+      final windowStart = max(0, i - 4);
+      final dense =
+          counts.sublist(windowStart, i + 1).where((c) => c >= threshold);
+      if (dense.length >= 3) return i;
+    }
+    return null;
+  }
+
+  double _luma(double r, double g, double b) =>
+      0.299 * r + 0.587 * g + 0.114 * b;
+
+  double _saturation(double r, double g, double b) {
+    final maxChannel = max(r, max(g, b));
+    final minChannel = min(r, min(g, b));
+    if (maxChannel <= 0) return 0;
+    return (maxChannel - minChannel) / maxChannel;
   }
 
   // ── Lifecycle ─────────────────────────────────
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _isStreaming = false;
     _controller?.dispose();
     _textRecognizer.close();
     super.dispose();
@@ -317,6 +1088,7 @@ class _CameraScanScreenState extends State<CameraScanScreen>
     final ctrl = _controller;
     if (ctrl == null || !ctrl.value.isInitialized) return;
     if (state == AppLifecycleState.inactive) {
+      _isStreaming = false;
       ctrl.dispose();
     } else if (state == AppLifecycleState.resumed) {
       _initializeCamera();
@@ -338,9 +1110,17 @@ class _CameraScanScreenState extends State<CameraScanScreen>
       body: Stack(
         children: [
           // Camera preview
-          Center(child: CameraPreview(_controller!)),
+          Positioned.fill(child: _buildCameraPreview()),
 
-          // Overlay with card cutout + scan line + corners
+          // Live bounding box overlay
+          if (_screenSpaceBoxes.isNotEmpty)
+            Positioned.fill(
+              child: CustomPaint(
+                painter: _BoundingBoxPainter(_screenSpaceBoxes),
+              ),
+            ),
+
+          // Card cutout + scan line + corners
           _buildOverlay(),
 
           // Back button
@@ -372,122 +1152,75 @@ class _CameraScanScreenState extends State<CameraScanScreen>
             ),
           ),
 
-          // Live field preview (appears while stabilising)
+          // Live field preview
           if (_previewData != null) _buildLivePreview(),
 
-          // Bottom controls
+          // Bottom status
           _buildBottomControls(),
         ],
       ),
     );
   }
 
-  // ── Overlay (cutout + corners + scan line) ────
+  // ── Overlay (scan guide + scan line) ──────────
+  Widget _buildCameraPreview() {
+    final controller = _controller!;
+    final previewSize = controller.value.previewSize;
+    if (previewSize == null) {
+      return CameraPreview(controller);
+    }
+
+    final displayWidth = previewSize.height;
+    final displayHeight = previewSize.width;
+    return ClipRect(
+      child: FittedBox(
+        fit: BoxFit.cover,
+        child: SizedBox(
+          width: displayWidth,
+          height: displayHeight,
+          child: CameraPreview(controller),
+        ),
+      ),
+    );
+  }
+
+  // ── Overlay (scan guide + scan line) ──────────
   Widget _buildOverlay() {
     return LayoutBuilder(builder: (context, constraints) {
-      // Visiting card is typically landscape 3.5 × 2 inches
-      final cardWidth = constraints.maxWidth * 0.88;
-      final cardHeight = cardWidth * (2 / 3.5);
+      final scanWidth = constraints.maxWidth * 0.88;
+      final scanHeight = constraints.maxHeight * 0.48;
 
       return Stack(
         children: [
-          // Dimmed surround with transparent cutout
-          ColorFiltered(
-            colorFilter: ColorFilter.mode(
-              Colors.black.withOpacity(0.55),
-              BlendMode.srcOut,
-            ),
-            child: Stack(
-              children: [
-                Container(
-                  decoration: const BoxDecoration(
-                    color: Colors.black,
-                    backgroundBlendMode: BlendMode.dstOut,
-                  ),
-                ),
-                Center(
-                  child: Container(
-                    width: cardWidth,
-                    height: cardHeight,
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Border outline
-          Center(
-            child: Container(
-              width: cardWidth,
-              height: cardHeight,
+          Positioned.fill(
+            child: DecoratedBox(
               decoration: BoxDecoration(
-                border: Border.all(color: Colors.white24, width: 1),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  _buildCorners(top: true, cardWidth: cardWidth),
-                  _buildCorners(top: false, cardWidth: cardWidth),
-                ],
+                color: Colors.black.withValues(alpha: 0.26),
               ),
             ),
           ),
-
-          // Scan line
-          _ScanningLine(width: cardWidth, height: cardHeight),
+          Center(
+            child: SizedBox(
+              width: scanWidth,
+              height: scanHeight,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.white10, width: 1),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+              ),
+            ),
+          ),
+          _ScanningLine(width: scanWidth, height: scanHeight),
         ],
       );
     });
   }
 
-  Widget _buildCorners({required bool top, required double cardWidth}) {
-    const color = Colors.blueAccent;
-    const thickness = 3.5;
-    const size = 36.0;
-
-    BoxDecoration make(bool isLeft) {
-      return BoxDecoration(
-        border: Border(
-          top: top
-              ? const BorderSide(color: color, width: thickness)
-              : BorderSide.none,
-          bottom: !top
-              ? const BorderSide(color: color, width: thickness)
-              : BorderSide.none,
-          left: isLeft
-              ? const BorderSide(color: color, width: thickness)
-              : BorderSide.none,
-          right: !isLeft
-              ? const BorderSide(color: color, width: thickness)
-              : BorderSide.none,
-        ),
-        borderRadius: BorderRadius.only(
-          topLeft: top && isLeft ? const Radius.circular(14) : Radius.zero,
-          topRight: top && !isLeft ? const Radius.circular(14) : Radius.zero,
-          bottomLeft: !top && isLeft ? const Radius.circular(14) : Radius.zero,
-          bottomRight:
-              !top && !isLeft ? const Radius.circular(14) : Radius.zero,
-        ),
-      );
-    }
-
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Container(width: size, height: size, decoration: make(true)),
-        Container(width: size, height: size, decoration: make(false)),
-      ],
-    );
-  }
-
   // ── Live field preview strip ──────────────────
   Widget _buildLivePreview() {
     final d = _previewData!;
+    final phone = d.primaryPhone ?? d.mobilePhone ?? d.officePhone;
     return Positioned(
       left: 16,
       right: 16,
@@ -498,14 +1231,13 @@ class _CameraScanScreenState extends State<CameraScanScreen>
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           decoration: BoxDecoration(
-            color: Colors.black.withOpacity(0.75),
+            color: Colors.black.withValues(alpha: 0.75),
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: Colors.blueAccent.withOpacity(0.4)),
+            border: Border.all(color: Colors.blueAccent.withValues(alpha: 0.4)),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Header
               Row(
                 children: [
                   Container(
@@ -529,13 +1261,13 @@ class _CameraScanScreenState extends State<CameraScanScreen>
                 ],
               ),
               const SizedBox(height: 10),
-              _previewRow(Icons.person_outline, d.name),
-              _previewRow(Icons.work_outline, d.designation),
-              _previewRow(Icons.business_outlined, d.company),
-              _previewRow(Icons.phone_outlined, d.phone),
+              _previewRow(Icons.person_outline, d.fullName),
+              _previewRow(Icons.work_outline, d.position),
+              _previewRow(Icons.business_outlined, d.companyName),
+              _previewRow(Icons.phone_outlined, phone),
               _previewRow(Icons.email_outlined, d.email),
               _previewRow(Icons.language_outlined, d.website),
-            ].where((w) => w is! SizedBox || true).toList(),
+            ],
           ),
         ),
       ),
@@ -574,7 +1306,6 @@ class _CameraScanScreenState extends State<CameraScanScreen>
       right: 0,
       child: Column(
         children: [
-          // Status pill
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 300),
             child: Container(
@@ -594,44 +1325,72 @@ class _CameraScanScreenState extends State<CameraScanScreen>
                     ? 'Capturing...'
                     : _stabilityCount > 0
                         ? 'Hold still... ($_stabilityCount/$_stabilityThreshold)'
-                        : 'Align visiting card in frame',
+                        : 'Point camera at visiting card',
                 style: const TextStyle(color: Colors.white, fontSize: 14),
               ),
             ),
           ),
-          // const SizedBox(height: 20),
-
-          // // Shutter button
-          // GestureDetector(
-          //   onTap: _captureImage,
-          //   child: AnimatedContainer(
-          //     duration: const Duration(milliseconds: 200),
-          //     width: 68,
-          //     height: 68,
-          //     decoration: BoxDecoration(
-          //       shape: BoxShape.circle,
-          //       border: Border.all(
-          //         color: _hasCaptured ? Colors.grey : Colors.white,
-          //         width: 4,
-          //       ),
-          //     ),
-          //     child: Center(
-          //       child: AnimatedContainer(
-          //         duration: const Duration(milliseconds: 200),
-          //         width: 52,
-          //         height: 52,
-          //         decoration: BoxDecoration(
-          //           color: _hasCaptured ? Colors.grey : Colors.white,
-          //           shape: BoxShape.circle,
-          //         ),
-          //       ),
-          //     ),
-          //   ),
-          // ),
         ],
       ),
     );
   }
+}
+
+class _DetectedCard {
+  final Rect bounds;
+  final List<Offset>? corners;
+
+  const _DetectedCard({
+    required this.bounds,
+    required this.corners,
+  });
+
+  bool get isPerspectiveCorrected => corners != null;
+}
+
+class _MaskComponent {
+  final int left;
+  final int top;
+  final int right;
+  final int bottom;
+  final int pixelCount;
+
+  const _MaskComponent({
+    required this.left,
+    required this.top,
+    required this.right,
+    required this.bottom,
+    required this.pixelCount,
+  });
+
+  int get width => right - left + 1;
+  int get height => bottom - top + 1;
+}
+
+// ─────────────────────────────────────────────
+// Bounding box painter
+// ─────────────────────────────────────────────
+class _BoundingBoxPainter extends CustomPainter {
+  final List<Rect> boxes;
+  _BoundingBoxPainter(this.boxes);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = const Color(0xFF00FF88).withValues(alpha: 0.65)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+
+    for (final box in boxes) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(box, const Radius.circular(3)),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BoundingBoxPainter old) => old.boxes != boxes;
 }
 
 // ─────────────────────────────────────────────
@@ -677,7 +1436,6 @@ class _ScanningLineState extends State<_ScanningLine>
             return Stack(
               alignment: Alignment.center,
               children: [
-                // Main scan line
                 Positioned(
                   top: widget.height * _animationController.value,
                   child: Container(
@@ -696,7 +1454,6 @@ class _ScanningLineState extends State<_ScanningLine>
                     ),
                   ),
                 ),
-                // Glow layer
                 Positioned(
                   top: widget.height * _animationController.value - 3,
                   child: Container(
@@ -706,7 +1463,7 @@ class _ScanningLineState extends State<_ScanningLine>
                       gradient: LinearGradient(
                         colors: [
                           Colors.transparent,
-                          Colors.blueAccent.withOpacity(0.18),
+                          Colors.blueAccent.withValues(alpha: 0.18),
                           Colors.transparent,
                         ],
                       ),

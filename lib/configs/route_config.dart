@@ -33,6 +33,10 @@ class RouteConfig {
         screen: const CameraScanScreen(),
         routeName: CameraScanScreen.routeName,
       ),
+      RouteItem(
+        screen: const CardReviewScreen(),
+        routeName: CardReviewScreen.routeName,
+      ),
     ];
   }
 

@@ -27,6 +27,7 @@ class FieldConst {
   static const String firstName = 'first_name';
   static const String middleName = 'middle_name';
   static const String lastName = 'last_name';
+  static const String coOwners = 'co_owners';
   static const String primaryPhone = 'primary_phone';
   static const String mobilePhone = 'mobile_phone';
   static const String officePhone = 'office_phone';
